@@ -1,3 +1,4 @@
+# { "Depends": "py-genlayer:1jb45aa8ynh2a9c9xn3b7qqh8sm5q93hwfp7jqmwsfhh8jpz09h6" }
 """Attestation — Verifiable Intelligence for Trusted Yardsticks. Rationale in DESIGN.md."""
 import json
 from dataclasses import dataclass
@@ -128,19 +129,6 @@ class Attestation(gl.Contract):
         if not rec.active and int(rec.reputation) >= int(self.min_reputation):
             rec.active = True
         return rec
-    def _final_score(self, functional: int, quality: int, security: int, completeness: int) -> int:
-        return (
-            functional * int(self.weight_functional)
-            + quality * int(self.weight_quality)
-            + security * int(self.weight_security)
-            + completeness * int(self.weight_completeness)
-        ) // 100
-    def _verdict(self, overall: int) -> str:
-        if overall >= int(self.pass_threshold):
-            return "PASS"
-        if overall >= int(self.partial_threshold):
-            return "PARTIAL"
-        return "FAIL"
     def _github_raw_base(self, repo_url: str, commit_hash: str) -> str:
         try:
             u = repo_url.rstrip("/")
@@ -150,7 +138,7 @@ class Attestation(gl.Contract):
             return f"https://raw.githubusercontent.com/{p[0]}/{p[1]}/{commit_hash}/" if len(p) >= 2 else ""
         except Exception:
             return ""
-    def _evaluate(self, repo_url: str, commit_hash: str, test_command: str, requirements: list[str], files: list[str], test_results_url: str) -> dict:
+    def _evaluate(self, repo_url: str, commit_hash: str, test_command: str, requirements: list[str], files: list[str], test_results_url: str, wf: int, wq: int, ws: int, wc: int, pt: int, pth: int) -> dict:
         def fetch(u):
             try:
                 return gl.nondet.web.render(u, mode="text") or ""
@@ -168,17 +156,18 @@ class Attestation(gl.Contract):
             if c:
                 file_contents.append(f"--- repo page ---\n{c[:4000]}")
         artifact_content = "\n\n".join(file_contents)
+        content_hash = Keccak256(artifact_content.encode()).hexdigest()
         test_results = f"\n\nTest Results:\n{fetch(test_results_url)[:3000]}" if test_results_url else ""
         reqs_text = "\n".join(f"- {r}" for r in requirements)
         head = f"Files ({repo_url}@{commit_hash}):\n{artifact_content}" if artifact_content else f"URL: {repo_url} Commit: {commit_hash}"
         prompt = (f"Score this deliverable 0-100 on 4 dims.\n{head}\nTest: {test_command}{test_results}\nReqs:\n{reqs_text}\n"
-            f"1 FUNCTIONAL(w{self.weight_functional}): works?tests?errors? 2 QUALITY(w{self.weight_quality}): organized?docs?names? 3 SECURITY(w{self.weight_security}): secrets?validation?injection? 4 COMPLETENESS(w{self.weight_completeness}): all reqs?edge cases?\n"
+            f"1 FUNCTIONAL(w{wf}): works?tests?errors? 2 QUALITY(w{wq}): organized?docs?names? 3 SECURITY(w{ws}): secrets?validation?injection? 4 COMPLETENESS(w{wc}): all reqs?edge cases?\n"
             f'JSON exactly: {{"functional":0-100,"quality":0-100,"security":0-100,"completeness":0-100,"reasoning":"brief"}}')
         res = gl.nondet.exec_prompt(prompt, response_format="json")
         functional = max(0, min(100, int(res.get("functional", 0) or 0))); quality = max(0, min(100, int(res.get("quality", 0) or 0))); security = max(0, min(100, int(res.get("security", 0) or 0))); completeness = max(0, min(100, int(res.get("completeness", 0) or 0)))
-        overall = self._final_score(functional, quality, security, completeness)
-        verdict = self._verdict(overall)
-        return {"functional": functional, "quality": quality, "security": security, "completeness": completeness, "overall": overall, "verdict": verdict}
+        overall = (functional * wf + quality * wq + security * ws + completeness * wc) // 100
+        verdict = "PASS" if overall >= pt else ("PARTIAL" if overall >= pth else "FAIL")
+        return {"functional": functional, "quality": quality, "security": security, "completeness": completeness, "overall": overall, "verdict": verdict, "content_hash": content_hash}
     def _audit_scorecard(self, sc: dict) -> bool:
         try:
             f = int(sc["functional"])
@@ -210,8 +199,9 @@ class Attestation(gl.Contract):
             return overall < pth
         return False
     def _run_consensus(self, repo_url: str, commit_hash: str, test_command: str, requirements: list[str], files: list[str], test_results_url: str) -> dict:
+        wf = int(self.weight_functional); wq = int(self.weight_quality); ws = int(self.weight_security); wc = int(self.weight_completeness); pt = int(self.pass_threshold); pth = int(self.partial_threshold)
         def leader_work() -> dict:
-            return self._evaluate(repo_url, commit_hash, test_command, requirements, files, test_results_url)
+            return self._evaluate(repo_url, commit_hash, test_command, requirements, files, test_results_url, wf, wq, ws, wc, pt, pth)
         def validator(leaders_res: Any) -> bool:
             if not isinstance(leaders_res, gl.vm.Return):
                 try:
@@ -226,16 +216,18 @@ class Attestation(gl.Contract):
                 mine = leader_work()
             except Exception:
                 return False
+            if leader_sc.get("content_hash") != mine["content_hash"]:
+                return False
             if not self._audit_scorecard(leader_sc):
                 return False
             for dim in ("functional", "quality", "security", "completeness"):
                 if abs(int(mine[dim]) - int(leader_sc[dim])) > SCORE_TOLERANCE:
                     return False
             return mine["verdict"] == leader_sc["verdict"]
-        verified = gl.vm.run_nondet_default(leader_work, validator)
+        verified = gl.vm.run_nondet_unsafe(leader_work, validator)
         v = verified
-        evidence_hash = _digest({"functional": v["functional"], "quality": v["quality"], "security": v["security"], "completeness": v["completeness"], "overall": v["overall"], "verdict": v["verdict"]})
-        return {"functional": v["functional"], "quality": v["quality"], "security": v["security"], "completeness": v["completeness"], "overall": v["overall"], "verdict": v["verdict"], "evidence_hash": evidence_hash}
+        evidence_hash = _digest({"functional": v["functional"], "quality": v["quality"], "security": v["security"], "completeness": v["completeness"], "overall": v["overall"], "verdict": v["verdict"], "content_hash": v["content_hash"]})
+        return {"functional": v["functional"], "quality": v["quality"], "security": v["security"], "completeness": v["completeness"], "overall": v["overall"], "verdict": v["verdict"], "content_hash": v["content_hash"], "evidence_hash": evidence_hash}
     @gl.public.write
     def register(self) -> None:
         sender = str(gl.message.sender_address)
